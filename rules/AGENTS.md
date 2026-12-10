@@ -1,0 +1,5 @@
+# AGY Hippocampus Memory Rules
+
+- **Surface Impressions & `/compact` Self-Healing**: `SessionStart` automatically loads `00-Impressions.md` from your local Obsidian memory vault (default `~/AgyMemory` or `$AGY_MEMORY_VAULT`). After `/compact`, `PreInvocation` automatically re-anchors surface impressions. Use this context naturally without reciting it unprompted.
+- **Single-Shot Flashback & Deep Recall**: When a user mentions a known project, decision, or archived note, `PreInvocation` surfaces a compact single-shot flashback automatically. If deeper details, configs, or troubleshooting history are needed, read the target Markdown file via `read_file` or run `python scripts/memory_tool.py search "<keyword>"`.
+- **Capture & Archival**: When asked to remember a preference/decision, or when wrapping up a project milestone, activate the `agy-hippocampus` skill to update notes, refresh `last_touched`, distill key capabilities into `00-Impressions.md` (keeping it ≤ 2000 chars), and commit a Git snapshot.

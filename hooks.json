@@ -1,0 +1,25 @@
+{
+  "agy-hippocampus": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python scripts/session_start.py",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/pre_invocation.py",
+        "timeout": 3
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python scripts/stop_capture.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

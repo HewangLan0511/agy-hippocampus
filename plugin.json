@@ -1,0 +1,11 @@
+{
+  "name": "agy-hippocampus",
+  "displayName": "AGY Hippocampus",
+  "version": "1.0.0",
+  "description": "Zero-dependency, local-first Obsidian memory plugin for Google Antigravity: surface impressions, /compact self-healing, single-shot keyword flashbacks, subagent isolation, and half-life decay with capability distillation.",
+  "suggestedPrompts": [
+    "Search my cross-project memory for previous architectural decisions",
+    "Remember this preference: always use uv for new Python projects",
+    "Consolidate today's 98-Inbox into long-term memory and create a Git snapshot"
+  ]
+}
