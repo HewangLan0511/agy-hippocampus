@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""PreInvocation hook:
+"""PreInvocation hook (v2.0):
 1. Steady-state fast path: invocationNum > 0 -> 0 injection, 0 disk writes (KV-cache friendly).
 2. Subagent guard: skip background subagents / Swarm workers.
-3. /compact self-healing: re-anchor 00-Impressions.md automatically after context compaction.
-4. Single-shot deduplicated keyword flashback: surface relevant project/decision/archive snippets
-   immediately on matching clues (at most once per note/item per conversation).
+3. /compact self-healing: re-anchor dual cards (00-Core.md + 00-Radar.md) + recent self user turns.
+4. Parallel-session live delta sync: lightweight stat-gated incremental sync of other windows' updates.
+5. Single-shot deduplicated keyword & alias flashback: surface relevant project/decision/archive
+   snippets immediately on matching clues (at most once per note/item per conversation).
 """
 
 from __future__ import annotations
@@ -15,9 +16,13 @@ from pathlib import Path
 from typing import Any
 
 from hook_common import (
+    MAX_DELTA_WM_CHARS,
     VAULT_DIR,
     emit_json,
+    get_latest_inbox_mtime,
     load_impressions_text,
+    load_self_recent_turns,
+    load_working_memory,
     read_conversation_signals,
     read_runtime,
     read_stdin_event,
@@ -27,13 +32,14 @@ from hook_common import (
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 TOKEN_SPLIT_RE = re.compile(r"[\s,，、/|()（）\[\]《》「」【】`\"':：;；·\-_]+")
 
+# Too generic words that should never trigger a flashback on their own
 STOP_TRIGGERS = {
     "project", "projects", "plugin", "plugins", "memory", "memories", "readme",
     "active", "done", "archived", "archive", "decision", "decisions", "daily",
     "task", "tasks", "note", "notes", "work", "test", "code", "file", "files",
     "python", "node", "git", "windows", "macos", "linux", "local", "tool", "tools",
-    "script", "antigravity", "hippocampus",
-    "项目", "插件", "记忆", "记录", "决策", "备忘", "归档", "笔记", "文件", "问题", "方案", "设置", "配置", "系统",
+    "script", "antigravity", "hippocampus", "项目", "插件", "记忆", "记录", "决策",
+    "备忘", "归档", "笔记", "文件", "问题", "方案", "设置", "配置", "系统",
 }
 
 MAX_FLASHBACK_ITEMS = 2
@@ -65,17 +71,20 @@ def _clean_list_field(raw: str) -> list[str]:
 def _extract_triggers_from_note(path: Path, meta: dict[str, str]) -> list[str]:
     triggers: list[str] = []
 
+    # 1. Explicit keywords / colloquial aliases in YAML frontmatter (highest precision)
     for key in ("keywords", "aliases"):
         triggers.extend(_clean_list_field(meta.get(key, "")))
 
+    # 2. Stem (e.g. quantum-router, billing-service)
     stem = path.stem.strip()
     if stem.lower() != "readme":
         triggers.append(stem)
         if "-" in stem or "_" in stem:
-            for p in re.split(r"[-_]+", stem):
-                if len(p) >= 3:
-                    triggers.append(p)
+            parts = [p for p in re.split(r"[-_]+", stem) if len(p) >= 3]
+            for p in parts:
+                triggers.append(p)
 
+    # 3. Title chunks
     title = meta.get("title", "").strip()
     if title:
         for chunk in re.split(r"[()（）/|\-—:：]+", title):
@@ -83,6 +92,7 @@ def _extract_triggers_from_note(path: Path, meta: dict[str, str]) -> list[str]:
             if c:
                 triggers.append(c)
 
+    # 4. Specific tags
     for tag in _clean_list_field(meta.get("tags", "")):
         triggers.append(tag)
 
@@ -130,6 +140,7 @@ def _match_decision_bullets(
     user_lower: str,
     already_flashed: set[str],
 ) -> list[tuple[str, str, str]]:
+    """For bullet-list notes like 03-Decisions/README.md, match individual bullet lines."""
     hits: list[tuple[str, str, str]] = []
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -146,7 +157,11 @@ def _match_decision_bullets(
             continue
         topic = m.group(1)
         topic_clean = re.sub(r"^\d{4}-\d{2}-\d{2}\s*\|\s*", "", topic).strip()
-        candidates = [tok.strip() for tok in TOKEN_SPLIT_RE.split(topic_clean) if tok.strip()]
+        candidates = [
+            tok.strip()
+            for tok in TOKEN_SPLIT_RE.split(topic_clean)
+            if tok.strip()
+        ]
         matched_kw = ""
         for cand in candidates:
             cl = cand.lower()
@@ -174,6 +189,7 @@ def _match_decision_bullets(
 
 
 def find_flashbacks(user_input: str, already_flashed: set[str]) -> list[tuple[str, str, str]]:
+    """Return up to MAX_FLASHBACK_ITEMS tuples of (entry_id, label, snippet)."""
     user_clean = (user_input or "").strip()
     if len(user_clean) < 2:
         return []
@@ -182,6 +198,7 @@ def find_flashbacks(user_input: str, already_flashed: set[str]) -> list[tuple[st
     results: list[tuple[str, str, str]] = []
     total_chars = 0
 
+    # 1. Decision bullets (high-value pitfall reminders)
     decisions_readme = VAULT_DIR / "03-Decisions" / "README.md"
     if decisions_readme.is_file():
         rel = str(decisions_readme.relative_to(VAULT_DIR)).replace("\\", "/")
@@ -193,7 +210,9 @@ def find_flashbacks(user_input: str, already_flashed: set[str]) -> list[tuple[st
             results.append(item)
             total_chars += len(item[2])
 
-    for folder in (VAULT_DIR / "02-Projects", VAULT_DIR / "99-Archive"):
+    # 2. Active project notes & archived notes
+    scan_dirs = [VAULT_DIR / "02-Projects", VAULT_DIR / "99-Archive"]
+    for folder in scan_dirs:
         if len(results) >= MAX_FLASHBACK_ITEMS or not folder.is_dir():
             continue
         for path in sorted(folder.glob("*.md")):
@@ -257,25 +276,44 @@ def run_pre_invocation(event: dict[str, Any]) -> dict[str, Any]:
     inject_parts: list[str] = []
     dirty = False
 
-    # 1. /compact self-healing: re-anchor surface impressions
+    # 1. /compact self-healing: re-anchor dual cards + recent self user turns
     if curr_compact and curr_compact != last_compact:
         msg, digest = load_impressions_text(reason="compact")
         if msg:
             inject_parts.append(msg)
             runtime["impressions_hash"] = digest
+        self_recent = load_self_recent_turns(conv_id, max_turns=2)
+        if self_recent:
+            inject_parts.append(self_recent)
         runtime["last_compact_marker"] = curr_compact
         flashed_set.clear()
         dirty = True
 
-    # 2. Single-shot deduplicated keyword flashback on fresh user input
+    # 2. Fresh user input: parallel-session working memory delta sync + keyword flashback
     if curr_user_input and curr_user_input != prev_user_input:
+        latest_mtime = get_latest_inbox_mtime()
+        last_wm_mtime = float(runtime.get("last_wm_mtime") or 0.0)
+        last_wm_ts = float(runtime.get("last_wm_ts") or 0.0)
+        if latest_mtime > last_wm_mtime:
+            wm_delta, new_wm_ts = load_working_memory(
+                exclude_conv_id=conv_id,
+                since_ts=last_wm_ts,
+                max_total_chars=MAX_DELTA_WM_CHARS,
+                mode="delta",
+            )
+            if wm_delta:
+                inject_parts.append(wm_delta)
+            if new_wm_ts > last_wm_ts:
+                runtime["last_wm_ts"] = new_wm_ts
+            runtime["last_wm_mtime"] = latest_mtime
+
         flashbacks = find_flashbacks(curr_user_input, flashed_set)
         if flashbacks:
             lines = ["[AGY Hippocampus · Single-Shot Memory Flashback]"]
             for entry_id, label, snippet in flashbacks:
                 flashed_set.add(entry_id)
                 lines.append(f"### {label}\n{snippet}")
-            lines.append("(Read the full note via read_file if deeper context is needed.)")
+            lines.append("(Read the full Markdown note via read_file if deeper context is needed.)")
             inject_parts.append("\n\n".join(lines))
         runtime["last_user_input"] = curr_user_input
         dirty = True

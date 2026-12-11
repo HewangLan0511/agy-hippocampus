@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Shared utilities for agy-hippocampus hooks:
-- Cross-platform vault resolution (AGY_MEMORY_VAULT env or ~/AgyMemory)
+"""Shared utilities for agy-hippocampus v2.0 hooks:
+- Cross-platform vault resolution ($AGY_MEMORY_VAULT or ~/AgyMemory)
+- Dual-card anti-bloat surface memory (00-Core.md locked + 00-Radar.md auto Top-N, legacy fallback)
+- L1 sliding 48h cross-session working memory with progressive temporal resolution
+- Sharded 98-Inbox/YYYY-MM-DD/<convId>.jsonl reader (backward compatible with flat files)
 - Per-conversation sharded runtime state with atomic writes (single-writer safe)
 - Read-only SQLite / transcript probes for subagent detection & /compact checkpoints
 - Strict Fail-Open stdin/stdout JSON helpers
@@ -8,6 +11,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -28,12 +32,20 @@ def get_vault_dir() -> Path:
 
 
 VAULT_DIR = get_vault_dir()
+CORE_FILE = VAULT_DIR / "00-Core.md"
+RADAR_FILE = VAULT_DIR / "00-Radar.md"
 IMPRESSIONS_FILE = VAULT_DIR / "00-Impressions.md"
+CANDIDATES_JSON_FILE = VAULT_DIR / "01-Profile" / "core-candidates.json"
 INBOX_DIR = VAULT_DIR / "98-Inbox"
+PROCESSED_INBOX_DIR = INBOX_DIR / "processed"
 LEGACY_CURSOR_FILE = INBOX_DIR / ".cursor.json"
 RUNTIME_DIR = INBOX_DIR / "runtime"
 
+MAX_CORE_CHARS = 800
 MAX_IMPRESSIONS_CHARS = 2500
+MAX_WORKING_MEMORY_CHARS = 700
+MAX_DELTA_WM_CHARS = 500
+WORKING_MEMORY_WINDOW_SEC = 48 * 3600
 MAX_RUNTIME_FILES = 200
 CHECKPOINT_STEP_TYPE = 23
 SQLITE_TIMEOUT_SEC = 0.05
@@ -41,6 +53,9 @@ TRANSCRIPT_FULL_SCAN_MAX_BYTES = 1024 * 1024
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
 
 SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+WHITESPACE_RE = re.compile(r"\s+")
 
 
 def read_stdin_event() -> dict[str, Any]:
@@ -366,28 +381,361 @@ def read_conversation_signals(
     return signals
 
 
+def _clean_snippet(raw: str, max_len: int) -> str:
+    text = MD_IMG_RE.sub("", raw or "")
+    text = MD_LINK_RE.sub(r"\1", text)
+    text = text.replace("**", "").replace("### ", "").replace("## ", "").replace("# ", "")
+    text = WHITESPACE_RE.sub(" ", text).strip()
+    if len(text) > max_len:
+        text = text[: max(1, max_len - 1)].rstrip() + "..."
+    return text
+
+
+def _load_ready_candidates_hint(max_items: int = 2) -> str:
+    """Return a concise internal hint if any core-growth candidates are ready and not snoozed."""
+    try:
+        if not CANDIDATES_JSON_FILE.is_file():
+            return ""
+        data = json.loads(CANDIDATES_JSON_FILE.read_text(encoding="utf-8", errors="replace"))
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return ""
+        today_str = datetime.date.today().isoformat()
+        ready_items = []
+        for it in items:
+            if not isinstance(it, dict) or it.get("status") != "ready":
+                continue
+            snooze_until = str(it.get("snooze_until") or "").strip()
+            if snooze_until and snooze_until > today_str:
+                continue
+            ready_items.append(it)
+        if not ready_items:
+            return ""
+        ready_items.sort(key=lambda x: str(x.get("last_seen") or ""), reverse=True)
+        lines = [
+            "[Core-Card Growth Pending Confirmation (mention lightly only on a matching topic or non-urgent chat; if ignored, snooze 7 days without nagging)]"
+        ]
+        for it in ready_items[:max_items]:
+            cid = str(it.get("id") or "")
+            scope = str(it.get("scope") or "global")
+            action = str(it.get("action") or "add")
+            rule = _clean_snippet(str(it.get("rule") or ""), 55)
+            lines.append(f"- [{cid}] ({scope}/{action}) {rule}")
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
 def load_impressions_text(reason: str = "start") -> tuple[str, str]:
-    """Load 00-Impressions.md and return (formatted_message, sha256_hash)."""
-    if not IMPRESSIONS_FILE.is_file():
+    """Load v2.0 dual cards (00-Core.md + 00-Radar.md), falling back to legacy 00-Impressions.md.
+
+    Returns (formatted_message, sha256_hash).
+    """
+    sections: list[str] = []
+    used_dual = False
+
+    if CORE_FILE.is_file():
+        core_txt = CORE_FILE.read_text(encoding="utf-8", errors="replace").strip()
+        if core_txt:
+            sections.append(core_txt)
+            used_dual = True
+    if RADAR_FILE.is_file():
+        radar_txt = RADAR_FILE.read_text(encoding="utf-8", errors="replace").strip()
+        if radar_txt:
+            sections.append(radar_txt)
+            used_dual = True
+
+    if not used_dual and IMPRESSIONS_FILE.is_file():
+        legacy_txt = IMPRESSIONS_FILE.read_text(encoding="utf-8", errors="replace").strip()
+        if legacy_txt:
+            sections.append(legacy_txt)
+
+    if not sections:
         return "", ""
-    content = IMPRESSIONS_FILE.read_text(encoding="utf-8", errors="replace").strip()
-    if not content:
-        return "", ""
+
+    content = "\n\n".join(sections).strip()
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
     if len(content) > MAX_IMPRESSIONS_CHARS:
         content = (
             content[:MAX_IMPRESSIONS_CHARS].rstrip()
-            + f"\n\n...(truncated; full file at {IMPRESSIONS_FILE})"
+            + f"\n\n...(truncated; full files in {VAULT_DIR})"
         )
+
     if reason == "compact":
         header = (
-            "[AGY Hippocampus · Surface Impressions Re-anchored After /compact]\n"
-            f"Context compaction detected. Re-anchored surface impressions from {VAULT_DIR}.\n\n"
+            "[AGY Hippocampus · Core & Radar Re-anchored After /compact]\n"
+            f"Context compaction detected. Re-anchored locked core card & dynamic radar from {VAULT_DIR}.\n\n"
         )
+        return header + content, digest
+
+    header = (
+        "[AGY Hippocampus · Core & Radar Loaded]\n"
+        f"Below are the locked core card and Top-N active project radar (local vault: {VAULT_DIR}). "
+        "Do not recite them unprompted; read deeper notes on demand via flashback clues or memory_tool.py search.\n\n"
+    )
+    out = header + content
+    ready_hint = _load_ready_candidates_hint(max_items=2)
+    if ready_hint:
+        out = out + "\n\n" + ready_hint
+    return out, digest
+
+
+# ---------------------------------------------------------------------------
+# L1 Working Memory (v2.0): Recent cross-session sliding window (48h)
+# - Reads 98-Inbox/ (flat & sharded YYYY-MM-DD/*.jsonl) + 98-Inbox/processed/
+# - User-centric: prioritizes user's actual words over verbose AI replies
+# - Progressive temporal resolution: <2h detailed, 2-24h compact, 24-48h fallback
+# ---------------------------------------------------------------------------
+
+def _parse_iso_ts(ts_str: str, fallback: float) -> float:
+    if not ts_str:
+        return fallback
+    try:
+        s = ts_str.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return fallback
+
+
+TRIVIAL_CONFIRM_RE = re.compile(
+    r"^(?:ok|okay|yes|y|go|sure|continue|next|1|2|行|好|好的|可以|嗯|继续|开始|没问题|收到)[!！。.~～]*$",
+    re.IGNORECASE,
+)
+
+
+def _pick_meaningful_users(users: list[tuple[float, str]], count: int) -> list[str]:
+    """Pick up to `count` most recent meaningful user turns (skipping trivial confirmations)."""
+    picked: list[str] = []
+    for _, txt in reversed(users):
+        cleaned = WHITESPACE_RE.sub(" ", txt).strip()
+        if not cleaned:
+            continue
+        if len(cleaned) <= 8 and TRIVIAL_CONFIRM_RE.match(cleaned):
+            continue
+        picked.append(cleaned)
+        if len(picked) >= count:
+            break
+    if not picked and users:
+        picked.append(WHITESPACE_RE.sub(" ", users[-1][1]).strip())
+    picked.reverse()
+    return picked
+
+
+def _format_rel_time(ts: float, now: float) -> str:
+    delta = max(0, int(now - ts))
+    if delta < 90:
+        return "just now"
+    if delta < 3600:
+        return f"{delta // 60}m ago"
+    if delta < 24 * 3600:
+        return f"{delta // 3600}h ago"
+    return f"{delta // (24 * 3600)}d ago"
+
+
+def _iter_inbox_jsonl_in_folder(folder: Path) -> list[Path]:
+    """Iterate both legacy flat *.jsonl and v2.0 sharded YYYY-MM-DD/*.jsonl inside folder."""
+    found: list[Path] = []
+    if not folder.is_dir():
+        return found
+    try:
+        for child in folder.iterdir():
+            try:
+                if child.is_file() and child.suffix == ".jsonl":
+                    found.append(child)
+                elif child.is_dir() and child.name not in ("runtime", "processed"):
+                    for sub in child.glob("*.jsonl"):
+                        if sub.is_file():
+                            found.append(sub)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return found
+
+
+def _iter_recent_inbox_files(now: float, window_sec: float = WORKING_MEMORY_WINDOW_SEC) -> list[Path]:
+    cutoff = now - window_sec - 3600
+    files: list[Path] = []
+    for folder in (INBOX_DIR, PROCESSED_INBOX_DIR):
+        for p in _iter_inbox_jsonl_in_folder(folder):
+            try:
+                if p.stat().st_mtime >= cutoff:
+                    files.append(p)
+            except Exception:
+                continue
+    files.sort(key=lambda p: p.stat().st_mtime)
+    return files
+
+
+def get_latest_inbox_mtime() -> float:
+    """Fast stat-only check of newest active 98-Inbox jsonl (flat or YYYY-MM-DD/<conv>.jsonl)."""
+    latest = 0.0
+    try:
+        for p in _iter_inbox_jsonl_in_folder(INBOX_DIR):
+            try:
+                mt = p.stat().st_mtime
+                if mt > latest:
+                    latest = mt
+            except Exception:
+                continue
+    except Exception:
+        return 0.0
+    return latest
+
+
+def _read_inbox_entries(
+    *,
+    now: float,
+    window_sec: float = WORKING_MEMORY_WINDOW_SEC,
+    since_ts: float = 0.0,
+) -> list[dict[str, Any]]:
+    cutoff = max(now - window_sec, since_ts)
+    entries: list[dict[str, Any]] = []
+    for path in _iter_recent_inbox_files(now, window_sec):
+        try:
+            fallback_ts = path.stat().st_mtime
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ts = _parse_iso_ts(str(obj.get("ts") or ""), fallback_ts)
+                    if ts <= cutoff:
+                        continue
+                    obj["_ts"] = ts
+                    entries.append(obj)
+        except Exception:
+            continue
+    entries.sort(key=lambda x: (x["_ts"], int(x.get("step") or 0)))
+    return entries
+
+
+def load_working_memory(
+    *,
+    exclude_conv_id: str = "",
+    since_ts: float = 0.0,
+    max_total_chars: int = MAX_WORKING_MEMORY_CHARS,
+    mode: str = "start",
+) -> tuple[str, float]:
+    """Build progressive-resolution cross-session working memory block.
+
+    Returns (formatted_text, latest_ts_seen).
+    """
+    now = time.time()
+    exclude_short = (exclude_conv_id or "").strip()[:8]
+    entries = _read_inbox_entries(now=now, since_ts=since_ts)
+    if not entries:
+        return "", since_ts
+
+    by_conv: dict[str, dict[str, Any]] = {}
+    latest_ts = since_ts
+    for item in entries:
+        ts = float(item["_ts"])
+        if ts > latest_ts:
+            latest_ts = ts
+        conv = str(item.get("conv") or "").strip()[:8]
+        if not conv or (exclude_short and conv == exclude_short):
+            continue
+        bucket = by_conv.setdefault(
+            conv,
+            {"conv": conv, "ws": "", "last_ts": 0.0, "users": [], "last_assistant": ""},
+        )
+        ws = str(item.get("ws") or "").strip()
+        if ws:
+            bucket["ws"] = Path(ws).name or ws
+        if ts >= bucket["last_ts"]:
+            bucket["last_ts"] = ts
+        role = str(item.get("role") or "")
+        text = str(item.get("text") or "").strip()
+        if role == "user" and text:
+            bucket["users"].append((ts, text))
+        elif role == "assistant" and text:
+            bucket["last_assistant"] = text
+
+    if not by_conv:
+        return "", latest_ts
+
+    convs = sorted(by_conv.values(), key=lambda c: c["last_ts"], reverse=True)
+    lines: list[str] = []
+    used = 0
+
+    for c in convs:
+        users = c["users"]
+        if not users:
+            continue
+        age = max(0.0, now - c["last_ts"])
+        rel_time = _format_rel_time(c["last_ts"], now)
+        ws_label = c["ws"] or "general"
+        total_u = len(users)
+
+        if age < 2 * 3600:
+            recent_u = [_clean_snippet(t, 90) for t in _pick_meaningful_users(users, 2)]
+            extra = f" ({total_u} turns)" if total_u > 2 else ""
+            user_part = " / ".join(recent_u)
+            ai_part = _clean_snippet(c["last_assistant"], 55) if c["last_assistant"] else ""
+            if ai_part:
+                line = f"- [{rel_time} · {ws_label}]{extra} User: \"{user_part}\" -> {ai_part}"
+            else:
+                line = f"- [{rel_time} · {ws_label}]{extra} User: \"{user_part}\""
+        elif age < 24 * 3600:
+            last_u = _clean_snippet(_pick_meaningful_users(users, 1)[0], 70)
+            extra = f" ({total_u} turns)" if total_u > 1 else ""
+            line = f"- [{rel_time} · {ws_label}]{extra} \"{last_u}\""
+        else:
+            if used >= 300:
+                continue
+            last_u = _clean_snippet(_pick_meaningful_users(users, 1)[0], 40)
+            line = f"- [{rel_time} · {ws_label}] \"{last_u}\""
+
+        if used + len(line) + 1 > max_total_chars:
+            if not lines:
+                line = line[: max(40, max_total_chars - 3)].rstrip() + "..."
+                lines.append(line)
+            break
+        lines.append(line)
+        used += len(line) + 1
+
+    if not lines:
+        return "", latest_ts
+
+    if mode == "delta":
+        header = "[AGY Hippocampus · Live Cross-Session Delta Sync]\n"
     else:
         header = (
-            "[AGY Hippocampus · Surface Impressions Loaded]\n"
-            f"Below are compact cross-project impressions (local vault: {VAULT_DIR}). "
-            "Do not recite them unprompted; read full notes on demand when clues arise.\n\n"
+            "[AGY Hippocampus · Working Memory (Recent 48h Cross-Session Activity)]\n"
+            "Recent activity from other windows (regardless of project archive status):\n"
         )
-    return header + content, digest
+    return header + "\n".join(lines), latest_ts
+
+
+def load_self_recent_turns(conv_id: str, max_turns: int = 2, max_chars: int = 360) -> str:
+    """For /compact self-healing: recover the latest 1-2 user turns of the current conversation."""
+    short_id = (conv_id or "").strip()[:8]
+    if not short_id:
+        return ""
+    now = time.time()
+    entries = _read_inbox_entries(now=now, window_sec=WORKING_MEMORY_WINDOW_SEC)
+    user_turns: list[str] = []
+    for item in entries:
+        if str(item.get("conv") or "").strip()[:8] != short_id:
+            continue
+        if str(item.get("role") or "") == "user":
+            txt = str(item.get("text") or "").strip()
+            if txt:
+                user_turns.append(txt)
+    if not user_turns:
+        return ""
+    picked = user_turns[-max_turns:]
+    per_turn = max(60, (max_chars - 40) // len(picked))
+    lines = ["[Pre-Compaction Current-Session User Turns]"]
+    for t in picked:
+        lines.append(f"- User recently said: \"{_clean_snippet(t, per_turn)}\"")
+    return "\n".join(lines)

@@ -1,21 +1,29 @@
-# `agy-hippocampus` · 海马体本地记忆插件
+# `agy-hippocampus` · 海马体本地记忆插件（v2.0）
 
 **[English](./README.md)** · 简体中文
 
-面向 **Google Antigravity** 的**零依赖、纯本地优先、原生兼容 Obsidian** 的跨项目长期记忆插件。架构模仿人类大脑海马体的三层记忆巩固机制：**表层印象 + 线索单次闪回 + 夜间睡眠整理 + 半衰期衰减与能力蒸馏**。
+面向 **Google Antigravity** 的**零依赖、纯本地优先、原生兼容 Obsidian** 的跨项目长期记忆插件。完整模拟人类大脑海马体的正向记忆流：**无条件分片捕获 → 48h 越近越细实时工作记忆 → 防膨胀双卡（上锁底卡 + Top-5 动态雷达）→ 确定性底卡成长观察池 → 口语别名单次闪回 → 夜间语义睡眠整理**。
 
 ---
 
-## 核心特性
+## v2.0 核心特性
 
 - **零第三方依赖、零常驻 MCP Token 开销**：仅使用 Python 3.10+ 标准库（`sqlite3`、`json`、`zipfile`、`pathlib`），无需向量数据库、无需后台常驻进程、无需额外 LLM API Key，也不注册常驻 MCP 工具占用上下文。
-- **人类三层记忆模型**：
-  1. **表层印象卡（`00-Impressions.md`，≤ 2000 字符）**：`SessionStart` 自动加载；长对话执行 `/compact` 压缩后由 `PreInvocation` 自动检测检查点并重新锚定。
-  2. **关键词单次闪回（`PreInvocation`）**：用户消息提及已知项目、避坑决策或归档笔记关键词时，自动单次注入精简摘要（每轮 ≤ 2 条、≤ 900 字，同会话按 ID 去重）；稳态工具循环（`invocationNum > 0`）做到 **0 注入、0 写盘**，完整保护 KV Cache。
-  3. **增量去噪捕获与睡眠整理（`Stop` + `memory_tool.py`）**：每轮对话结束由 `Stop` Hook 按会话分片游标增量提取去噪摘要写入 `98-Inbox/`；配合 Antigravity 定时自动化（如每晚 23:00）自动整理进 Obsidian 笔记、执行差异化半衰期衰减、蒸馏能力履历并生成 Git/压缩包快照。
-- **子代理 / Swarm 隔离保护**：三个 Hook 均通过只读 SQLite protobuf 探针识别后台子代理与 Swarm Worker 并自动跳过，不浪费 Token、不污染 `98-Inbox/`。
-- **单写者分片 + 原子写 + 严格 Fail-Open**：每个会话状态独立分片保存于 `98-Inbox/runtime/<convId>.json`，全部采用同目录临时文件 `os.replace` 原子写入；所有 Hook 外层严格 Fail-Open，异常时静默输出 `{}`，绝不阻塞正常对话。
-- **人设 + 记忆一体化打包**：`memory_tool.py pack-backup` 默认把记忆库与 `~/.gemini/config/GEMINI.md` 一并打包（附 `_persona/RESTORE.md` 还原指引），换设备轻松完整复现。
+- **防膨胀物理双卡（`00-Core.md` + `00-Radar.md`）**：
+  - **上锁核心底卡 `00-Core.md`（硬红线 ≤ 800 字符）**：只放长期稳定的环境、硬偏好与蒸馏履历；每日/每周自动整理严禁改写，彻底杜绝长期运行后的提示词漂移与膨胀。
+  - **动态近况雷达 `00-Radar.md`（脚本确定性生成 Top 5）**：由 `memory_tool.py build-radar --top 5` 自动刷新；第 6 个及以后的项目安稳退居 `02-Projects/` 书架，不占封面字数，聊到关键词或口语外号时按线索自动闪回。
+  - *100% 向下兼容*：已有 v1 旧版 `00-Impressions.md` 记忆库无需迁移即可自动回退读取。
+- **上锁底卡成长观察池（“AI 听语义 + 脚本做算账”）**：
+  - 夜间整理发现新习惯或新要求时，不直接改 `00-Core.md`，而是调用 `memory_tool.py candidate-record` 记入 `01-Profile/core-candidates.json`（自动渲染可读视图 `core-candidates.md`），区分 4 大类（表达/排错/工程/协作）、作用域（`global`/`project`）与动作（`add`/`revise`）。
+  - **防刷票与零打扰铁律**：严格要求**跨天且跨会话 ≥ 2 次**才自动晋升 `ready`；单次随口提及满 21 天淡忘、否决冷却 60 天、呈报不搭茬自动静默 7 天绝不追问、活跃池上限 15 条，并用 `core-check` 强校验 800 字符红线。
+- **正向数据流 & 48h 实时工作记忆**：
+  - **按会话分片收件箱（`98-Inbox/YYYY-MM-DD/<convId8>.jsonl`）**：`Stop` Hook 按窗口分片写入，彻底消除多窗口并发写冲突（完全兼容旧平铺 `*.jsonl`）。
+  - **越近越细滑动窗口**：`SessionStart` 兼读 `98-Inbox/` 与 `98-Inbox/processed/`（跨过 23:00 整理不断层），重用户原话轻 AI 客套：`<2h` 高清、`2~24h` 摘要、`24~48h` 极简兜底（总预算 ≤ 700 字）。
+  - **并行老窗口热同步**：`PreInvocation` 仅通过轻量 `stat` 检测 mtime 变化，只在其他窗口有新动态时增量注入一次；无变化及稳态工具循环（`invocationNum > 0`）保持 **0 注入、0 写盘**，完整保护 KV Cache。
+  - **`/compact` 自愈 + 原话兜底**：检测到上下文压缩检查点后自动重锚双卡，并捞回当前会话压缩前最后 2 轮用户原话，防失忆。
+- **关键词与口语别名单次闪回**：项目笔记支持 YAML `aliases` 口语外号与 `keywords`，日常聊天随口提到即可单次唤醒精简摘要（每轮 ≤ 2 条、≤ 900 字，同会话去重）。
+- **子代理 / Swarm 隔离 + 严格 Fail-Open**：只读 SQLite protobuf 探针自动跳过后台子代理与 Swarm Worker；所有状态写入采用同目录临时文件 `os.replace` 原子替换，异常静默返回 `{}` 绝不阻塞正常对话。
+- **禁止擅自冷归档**：`decay` 默认仅做 dry-run 报告，未经用户确认绝不擅自把活跃项目移入 `99-Archive/`。
 
 ---
 
@@ -30,7 +38,7 @@ git clone https://github.com/HewangLan0511/agy-hippocampus.git
 cd agy-hippocampus
 
 # 纯拷贝安装到 ~/.gemini/config/plugins/agy-hippocampus
-# 并自动在 ~/AgyMemory 初始化 Obsidian 记忆库模板（不覆盖已有文件）
+# 并自动在 ~/AgyMemory 初始化双卡 Obsidian 记忆库模板（不覆盖已有文件）
 python scripts/install.py
 ```
 
@@ -57,17 +65,21 @@ python scripts/install.py --uninstall
 
 ```text
 ~/AgyMemory/ (或 $AGY_MEMORY_VAULT)
-├── 00-Impressions.md        # 表层印象卡（≤ 2000 字符，启动与压缩后自动注入）
+├── 00-Core.md                         # 上锁核心底卡（≤ 800 字符，仅用户确认后修订）
+├── 00-Radar.md                        # 脚本自动生成的 Top-5 动态近况雷达
 ├── 01-Profile/
-│   └── preferences.md       # 环境、开发习惯与偏好（默认 pinned 免衰减）
-├── 02-Projects/             # 活跃项目档案（半衰期：30 天）
+│   ├── preferences.md                 # 详细环境与开发习惯（默认 pinned 免衰减）
+│   ├── core-candidates.json           # 底卡成长观察池权威账本
+│   └── core-candidates.md             # 脚本自动渲染的可读观察本
+├── 02-Projects/                       # 活跃项目档案（含 summary 与口语 aliases）
 ├── 03-Decisions/
-│   └── README.md            # 跨项目决策与避坑备忘（默认 pinned 免衰减）
-├── 04-Daily/                # 每日睡眠整理日志（YYYY-MM-DD.md）
-├── 98-Inbox/                # Stop Hook 自动去噪捕获的增量对话 + 分片状态
+│   └── README.md                      # 跨项目决策与避坑备忘（默认 pinned 免衰减）
+├── 04-Daily/                          # 每日睡眠整理日志（YYYY-MM-DD.md）
+├── 98-Inbox/                          # Stop Hook 按会话分片捕获 + 运行态分片
+│   ├── YYYY-MM-DD/<convId8>.jsonl
 │   ├── runtime/<convId>.json
 │   └── processed/
-└── 99-Archive/              # 半衰期衰减沉降的冷记忆（只归不删，可检索、唤醒 2 次自动复活）
+└── 99-Archive/                        # 经用户确认沉降的冷记忆（只归不删，唤醒 2 次自动复活）
 ```
 
 ---
@@ -75,16 +87,25 @@ python scripts/install.py --uninstall
 ## 常用命令（`scripts/memory_tool.py`）
 
 ```bash
-python scripts/memory_tool.py init                       # 初始化记忆库模板
-python scripts/memory_tool.py search "关键词"             # 按热度与时间权重检索
-python scripts/memory_tool.py rank                       # 查看全库有效热度排行
-python scripts/memory_tool.py touch "99-Archive/foo.md"  # 刷新热度（冷归档唤醒 2 次自动复活）
-python scripts/memory_tool.py decay                      # 预览半衰期衰减候选
-python scripts/memory_tool.py decay --apply              # 执行沉降归档到 99-Archive/
-python scripts/memory_tool.py inbox-dump                 # 查看待整理的 98-Inbox 增量
-python scripts/memory_tool.py inbox-clear                # 归档已消费的收件箱
-python scripts/memory_tool.py commit "memo: sync"        # 提交本地 Git 版本快照
-python scripts/memory_tool.py pack-backup                # 打包备份（默认附带 GEMINI.md 人设）
+python scripts/memory_tool.py init                          # 初始化双卡记忆库模板
+python scripts/memory_tool.py build-radar --top 5           # 确定性重建 00-Radar.md
+python scripts/memory_tool.py core-check                    # 校验 00-Core.md 800 字红线
+python scripts/memory_tool.py candidate-list                # 查看观察中/待转正候选条款
+python scripts/memory_tool.py candidate-record \
+  --category engineering --scope global --action add \
+  --rule "新建 Python 项目默认使用 uv" \
+  --evidence "以后默认都用 uv" --session a1b2c3d4           # 记录或合并观察到的习惯
+python scripts/memory_tool.py candidate-decide \
+  --id engr-123456 --decision promote                       # promote / dismiss / snooze
+python scripts/memory_tool.py candidate-gc                  # 清理超期单次观察与到期冷却
+python scripts/memory_tool.py search "关键词"                # 按热度与时间权重检索
+python scripts/memory_tool.py rank                          # 查看全库有效热度排行
+python scripts/memory_tool.py touch "99-Archive/foo.md"     # 刷新热度（冷归档唤醒 2 次自动复活）
+python scripts/memory_tool.py decay                         # 预览半衰期衰减候选（默认 dry-run）
+python scripts/memory_tool.py inbox-dump                    # 查看待整理的 98-Inbox（兼容平铺与分片）
+python scripts/memory_tool.py inbox-clear                   # 归档已消费的收件箱
+python scripts/memory_tool.py commit "memo: sync"           # 提交本地 Git 版本快照
+python scripts/memory_tool.py pack-backup                   # 打包备份（默认附带 GEMINI.md 人设）
 ```
 
 ---
@@ -94,9 +115,9 @@ python scripts/memory_tool.py pack-backup                # 打包备份（默认
 在 Antigravity 的「自动化」面板中新建两个定时任务即可实现全自动闭环：
 
 1. **每日睡眠整理（每天 23:00）**
-   > 激活 `agy-hippocampus` 技能：运行 `memory_tool.py inbox-dump`，将有价值的进展、偏好与避坑记录整理进 `01-Profile/`、`02-Projects/`、`03-Decisions/` 和 `00-Impressions.md`（控制 ≤ 2000 字符），写入 `04-Daily/YYYY-MM-DD.md`，随后执行 `inbox-clear`、`commit` 和 `pack-backup`。
-2. **每周衰减沉降与能力蒸馏（每周日 23:30）**
-   > 激活 `agy-hippocampus` 技能：运行 `memory_tool.py decay --apply` 将低热度旧项目沉降到 `99-Archive/`，先将其 `capability` 能力关键词蒸馏进 `00-Impressions.md`，最后执行 `commit`。
+   > 激活 `agy-hippocampus` 技能：运行 `memory_tool.py inbox-dump`，按语义主题将有价值的进展、偏好与避坑记录整理进 `01-Profile/`、`02-Projects/`（补齐 `summary` 与 `aliases`）和 `03-Decisions/`，严禁修改 `00-Core.md`；发现新习惯用 `candidate-record` 记入观察本；随后执行 `candidate-gc`、`build-radar --top 5`、写入 `04-Daily/YYYY-MM-DD.md`，最后执行 `inbox-clear`、`commit` 和 `pack-backup`。
+2. **每周复盘与衰减体检（每周日 23:30）**
+   > 激活 `agy-hippocampus` 技能：运行 `memory_tool.py decay`（仅 dry-run 报告，未经用户确认严禁自动移入 `99-Archive/`），运行 `candidate-gc`、`build-radar --top 5`、`core-check` 并执行 `commit`。
 
 ---
 

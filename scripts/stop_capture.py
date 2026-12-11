@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Stop hook:
+"""Stop hook (v2.0):
 - Skips background subagents / Swarm workers so inbox stays clean.
-- Incrementally captures denoised conversation snippets into 98-Inbox/.
-- Uses per-conversation sharded runtime JSON with atomic writes (single-writer safe).
+- Incrementally captures denoised conversation snippets into per-conversation sharded
+  98-Inbox/YYYY-MM-DD/<convId8>.jsonl (eliminates concurrent multi-window write races).
+- Uses per-conversation sharded runtime JSON with atomic writes (single-writer safe),
+  seamlessly migrating cursors from legacy 98-Inbox/.cursor.json when present.
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ def main() -> None:
             emit_json({})
             return
 
+        # Skip background subagents / Swarm workers
         signals = read_conversation_signals(event, check_subagent=True, check_compact=False)
         if signals["is_subagent"]:
             emit_json({})
@@ -128,9 +131,10 @@ def main() -> None:
                             })
 
         if entries:
-            INBOX_DIR.mkdir(parents=True, exist_ok=True)
             today = datetime.datetime.now().strftime("%Y-%m-%d")
-            out_file = INBOX_DIR / f"{today}.jsonl"
+            day_dir = INBOX_DIR / today
+            day_dir.mkdir(parents=True, exist_ok=True)
+            out_file = day_dir / f"{conv_id[:8]}.jsonl"
             with out_file.open("a", encoding="utf-8") as out:
                 for item in entries:
                     out.write(json.dumps(item, ensure_ascii=False) + "\n")
@@ -141,6 +145,7 @@ def main() -> None:
 
         emit_json({})
     except Exception:
+        # Strict Fail-Open
         emit_json({})
 
 

@@ -1,11 +1,11 @@
 {
   "name": "agy-hippocampus",
   "displayName": "AGY Hippocampus",
-  "version": "1.0.0",
-  "description": "Zero-dependency, local-first Obsidian memory plugin for Google Antigravity: surface impressions, /compact self-healing, single-shot keyword flashbacks, subagent isolation, and half-life decay with capability distillation.",
+  "version": "2.0.0",
+  "description": "Zero-dependency, local-first Obsidian memory plugin (v2.0) for Google Antigravity: anti-bloat dual cards (locked 00-Core + auto Top-5 00-Radar), deterministic core-growth observation pool, 48h live cross-session working memory with parallel delta sync, sharded inbox capture, /compact self-healing, single-shot keyword/alias flashbacks, and subagent isolation.",
   "suggestedPrompts": [
     "Search my cross-project memory for previous architectural decisions",
-    "Remember this preference: always use uv for new Python projects",
-    "Consolidate today's 98-Inbox into long-term memory and create a Git snapshot"
+    "Record a new preference candidate in the observation pool",
+    "Consolidate today's 98-Inbox into long-term memory, refresh 00-Radar.md, and create a Git snapshot"
   ]
 }
