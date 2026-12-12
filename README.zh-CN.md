@@ -1,14 +1,14 @@
-# `agy-hippocampus` · 海马体本地记忆插件（v2.0）
+# `agy-hippocampus` · 海马体本地记忆插件（v2.1）
 
 **[English](./README.md)** · 简体中文
 
-面向 **Google Antigravity** 的**零依赖、纯本地优先、原生兼容 Obsidian** 的跨项目长期记忆插件。完整模拟人类大脑海马体的正向记忆流：**无条件分片捕获 → 48h 越近越细实时工作记忆 → 防膨胀双卡（上锁底卡 + Top-5 动态雷达）→ 确定性底卡成长观察池 → 口语别名单次闪回 → 夜间语义睡眠整理**。
+面向 **Google Antigravity** 的**零依赖、纯本地优先、原生兼容 Obsidian** 的跨项目长期记忆插件。完整模拟人类大脑海马体的正向记忆流：**无条件分片捕获 → 48h 越近越细实时工作记忆 → 防膨胀双卡（上锁底卡 + Top-5 动态雷达）→ 确定性底卡成长观察池 → 关键词 + 可选离线语义闪回与 1-hop 联想 → 夜间语义睡眠整理**。
 
 ---
 
-## v2.0 核心特性
+## v2.1 核心特性
 
-- **零第三方依赖、零常驻 MCP Token 开销**：仅使用 Python 3.10+ 标准库（`sqlite3`、`json`、`zipfile`、`pathlib`），无需向量数据库、无需后台常驻进程、无需额外 LLM API Key，也不注册常驻 MCP 工具占用上下文。
+- **默认零第三方依赖、零常驻 MCP Token 开销**：核心功能仅使用 Python 3.10+ 标准库（`sqlite3`、`json`、`zipfile`、`pathlib`），无需向量数据库、无需后台常驻进程、无需额外 LLM API Key，也不注册常驻 MCP 工具占用上下文。
 - **防膨胀物理双卡（`00-Core.md` + `00-Radar.md`）**：
   - **上锁核心底卡 `00-Core.md`（硬红线 ≤ 800 字符）**：只放长期稳定的环境、硬偏好与蒸馏履历；每日/每周自动整理严禁改写，彻底杜绝长期运行后的提示词漂移与膨胀。
   - **动态近况雷达 `00-Radar.md`（脚本确定性生成 Top 5）**：由 `memory_tool.py build-radar --top 5` 自动刷新；第 6 个及以后的项目安稳退居 `02-Projects/` 书架，不占封面字数，聊到关键词或口语外号时按线索自动闪回。
@@ -21,7 +21,11 @@
   - **越近越细滑动窗口**：`SessionStart` 兼读 `98-Inbox/` 与 `98-Inbox/processed/`（跨过 23:00 整理不断层），重用户原话轻 AI 客套：`<2h` 高清、`2~24h` 摘要、`24~48h` 极简兜底（总预算 ≤ 700 字）。
   - **并行老窗口热同步**：`PreInvocation` 仅通过轻量 `stat` 检测 mtime 变化，只在其他窗口有新动态时增量注入一次；无变化及稳态工具循环（`invocationNum > 0`）保持 **0 注入、0 写盘**，完整保护 KV Cache。
   - **`/compact` 自愈 + 原话兜底**：检测到上下文压缩检查点后自动重锚双卡，并捞回当前会话压缩前最后 2 轮用户原话，防失忆。
-- **关键词与口语别名单次闪回**：项目笔记支持 YAML `aliases` 口语外号与 `keywords`，日常聊天随口提到即可单次唤醒精简摘要（每轮 ≤ 2 条、≤ 900 字，同会话去重）。
+- **三段式混合闪回 + 1-hop 温和联想（可选自备离线 ONNX 模型）**：
+  - **第一段（0ms，默认开启）**：按 YAML `aliases` 口语外号与 `keywords` 精准单次闪回。
+  - **第二段（按需可选）**：仅当关键词 0 命中且已配置本地 ONNX 向量模型时，触发离线语义补召回（带余弦门槛 + Top1/Top2 领先度防误报，换种说法也能捞回旧项目）。
+  - **第三段（<2ms，纯 SQLite）**：沿预计算的 Obsidian `[[双链]]` 与强语义/共享标签连边，最多温和带出 **1 条 1-hop 关联记忆**（不加载 ONNX）。
+  - **限时 `until` 自动退场**：笔记 YAML 加 `until: YYYY-MM-DD` 或决策条目末尾加 `[until:YYYY-MM-DD]`，到期次日自动退出雷达与闪回（原文永不删除）。
 - **子代理 / Swarm 隔离 + 严格 Fail-Open**：只读 SQLite protobuf 探针自动跳过后台子代理与 Swarm Worker；所有状态写入采用同目录临时文件 `os.replace` 原子替换，异常静默返回 `{}` 绝不阻塞正常对话。
 - **禁止擅自冷归档**：`decay` 默认仅做 dry-run 报告，未经用户确认绝不擅自把活跃项目移入 `99-Archive/`。
 
@@ -51,7 +55,28 @@ python scripts/install.py --vault ~/Documents/AgyMemory
 
 直接用 **Obsidian** 打开 `~/AgyMemory` 即可随时查阅、编辑和双链浏览全部记忆笔记。
 
-### 2. 卸载
+### 2. 可选：开启离线语义闪回与 1-hop 联想（自选模型，仓库零二进制）
+
+本插件默认零依赖开箱即用，**仓库本身不捆绑任何模型文件**。如果你希望获得“换种说法也能捞出旧记忆 + 1-hop 温和联想”，按自己的语种任选一颗轻量 ONNX 句向量模型即可：
+
+1. **安装可选的本地 CPU 推理依赖**：
+   ```bash
+   pip install numpy onnxruntime tokenizers
+   ```
+2. **下载你喜欢的 ONNX 句向量模型**（目录内包含 `model.onnx` 或 `onnx/model_quantized.onnx` + `tokenizer.json`）：
+   - **中文推荐**：`Xenova/bge-small-zh-v1.5`（量化版约 24 MB，单次推理 ~2ms）
+   - **英文推荐**：`Xenova/bge-small-en-v1.5`（量化版约 33 MB）
+   - **多语言推荐**：`Xenova/multilingual-e5-small`（量化版约 118 MB）
+3. **配置模型位置**：将模型文件放到 `~/.gemini/config/plugins/agy-hippocampus/models/`，**或者**设置环境变量 `AGY_EMBED_MODEL_DIR` 指向你的模型目录。
+   - 可选微调变量：`AGY_EMBED_QUERY_PREFIX`（检索指令前缀，对 `bge`/`e5` 自动识别）与 `AGY_EMBED_POOLING`（`cls` 或 `mean`，自动识别）。
+4. **构建派生索引**（缓存存于 `98-Inbox/runtime/semantic_index.sqlite`，自动排除出 Git 与备份，后续随 `build-radar` 增量更新）：
+   ```bash
+   python ~/.gemini/config/plugins/agy-hippocampus/scripts/memory_tool.py index-build
+   python ~/.gemini/config/plugins/agy-hippocampus/scripts/memory_tool.py index-status
+   ```
+   若日后移除模型目录或未安装依赖，插件会自动静默降级回纯关键词/别名模式，零报错、零阻塞。
+
+### 3. 卸载
 
 ```bash
 python scripts/install.py --uninstall
@@ -98,7 +123,10 @@ python scripts/memory_tool.py candidate-record \
 python scripts/memory_tool.py candidate-decide \
   --id engr-123456 --decision promote                       # promote / dismiss / snooze
 python scripts/memory_tool.py candidate-gc                  # 清理超期单次观察与到期冷却
-python scripts/memory_tool.py search "关键词"                # 按热度与时间权重检索
+python scripts/memory_tool.py search "关键词或自然语言"        # 混合关键词+可选语义检索（--lexical 强制纯关键词）
+python scripts/memory_tool.py recall "模糊自然语言线索"        # 语义回想 + 1-hop 联想关联
+python scripts/memory_tool.py index-build [--force]          # 构建/增量刷新可选离线 ONNX 语义索引
+python scripts/memory_tool.py index-status                   # 查看可选模型与索引缓存状态
 python scripts/memory_tool.py rank                          # 查看全库有效热度排行
 python scripts/memory_tool.py touch "99-Archive/foo.md"     # 刷新热度（冷归档唤醒 2 次自动复活）
 python scripts/memory_tool.py decay                         # 预览半衰期衰减候选（默认 dry-run）

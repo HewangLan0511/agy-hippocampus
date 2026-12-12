@@ -11,7 +11,7 @@
       {
         "type": "command",
         "command": "python scripts/pre_invocation.py",
-        "timeout": 3
+        "timeout": 5
       }
     ],
     "Stop": [

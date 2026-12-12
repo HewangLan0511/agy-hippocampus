@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Automated end-to-end test suite for agy-hippocampus v2.0 (stdlib unittest only)."""
+"""Automated end-to-end test suite for agy-hippocampus v2.1 (stdlib unittest only)."""
 
 from __future__ import annotations
 
+from contextlib import closing
 import datetime
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -53,7 +55,7 @@ class TestAgyHippocampusV2(unittest.TestCase):
         plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
         hooks = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["name"], "agy-hippocampus")
-        self.assertEqual(plugin["version"], "2.0.0")
+        self.assertEqual(plugin["version"], "2.1.0")
         self.assertIn("SessionStart", hooks["agy-hippocampus"])
         self.assertIn("PreInvocation", hooks["agy-hippocampus"])
         self.assertIn("Stop", hooks["agy-hippocampus"])
@@ -394,6 +396,106 @@ class TestAgyHippocampusV2(unittest.TestCase):
             self.assertIn("_persona/RESTORE.md", names)
             self.assertIn("00-Core.md", names)
             self.assertIn("00-Radar.md", names)
+
+    def test_v21_until_expiry_fail_open_and_1hop_association(self) -> None:
+        yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+        tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+
+        (self.vault / "02-Projects" / "temp-expired.md").write_text(
+            f"---\ntitle: Expired Sprint\naliases: [expired-alias]\nuntil: {yesterday}\nlast_touched: {yesterday}\n---\n\nOld temporary sprint.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "02-Projects" / "temp-active.md").write_text(
+            f"---\ntitle: Active Sprint\naliases: [active-alias]\nuntil: {tomorrow}\nlast_touched: {tomorrow}\n---\n\nCurrent temporary sprint.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "03-Decisions" / "README.md").write_text(
+            f"---\ntitle: Decisions\n---\n\n"
+            f"- **2026-12-01 | Temporary Bypass Token**: Use canary bypass. [until:{yesterday}]\n"
+            f"- **2026-12-10 | Active Canary Rule**: Keep canary live. [until:{tomorrow}]\n",
+            encoding="utf-8",
+        )
+
+        # Ensure no local model is picked up in CI / clean user machine
+        clean_env = dict(self.env, AGY_EMBED_MODEL_DIR=str(self.tmp / "no-model"))
+
+        # build-radar skips expired project and succeeds without a model
+        radar_out = run_script("memory_tool.py", ["build-radar", "--top", "5"], env=clean_env).stdout
+        self.assertIn("RADAR_BUILT", radar_out)
+        radar_txt = (self.vault / "00-Radar.md").read_text(encoding="utf-8")
+        self.assertIn("Active Sprint", radar_txt)
+        self.assertNotIn("Expired Sprint", radar_txt)
+
+        # index-status & index-build degrade cleanly when no model is configured
+        st = json.loads(run_script("memory_tool.py", ["index-status"], env=clean_env).stdout)
+        self.assertFalse(st["model_available"])
+        idx_res = run_script("memory_tool.py", ["index-build"], env=clean_env, check=False)
+        self.assertNotEqual(idx_res.returncode, 0)
+        self.assertIn("model_not_configured", idx_res.stdout)
+
+        # recall gracefully falls back to keyword search without a model
+        rec_out = run_script("memory_tool.py", ["recall", "Active Sprint"], env=clean_env).stdout
+        self.assertIn("Active Sprint", rec_out)
+
+        # PreInvocation skips expired notes/decisions and surfaces active ones
+        r_exp = json.loads(
+            run_script(
+                "pre_invocation.py",
+                stdin_obj={"conversationId": "u1", "invocationNum": 0, "isSubagent": False, "lastUserInput": "Check expired-alias and Bypass Token"},
+                env=clean_env,
+            ).stdout
+        )
+        self.assertEqual(r_exp, {})
+
+        # Seed a pure-SQLite derived association cache (no ONNX needed) to verify 1-hop neighbor
+        idx_db = self.vault / "98-Inbox" / "runtime" / "semantic_index.sqlite"
+        idx_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(idx_db)) as db:
+            with db:
+                db.executescript(
+                    """
+                    CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                    CREATE TABLE docs (
+                        entry_id TEXT PRIMARY KEY, rel_path TEXT NOT NULL, kind TEXT NOT NULL,
+                        title TEXT NOT NULL, summary TEXT NOT NULL, snippet TEXT NOT NULL,
+                        aliases_json TEXT NOT NULL, tags_json TEXT NOT NULL, links_json TEXT NOT NULL,
+                        until_day TEXT NOT NULL DEFAULT '', in_archive INTEGER NOT NULL DEFAULT 0,
+                        weight REAL NOT NULL DEFAULT 3.0, last_touched TEXT NOT NULL DEFAULT '',
+                        content_hash TEXT NOT NULL, embedding BLOB NOT NULL, updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE associations (
+                        src_id TEXT NOT NULL, dst_id TEXT NOT NULL,
+                        strength REAL NOT NULL, reason TEXT NOT NULL,
+                        PRIMARY KEY (src_id, dst_id)
+                    );
+                    """
+                )
+                db.execute(
+                    "INSERT INTO docs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("02-Projects/temp-active.md", "02-Projects/temp-active.md", "project", "Active Sprint",
+                     "Current sprint", "Current temporary sprint.", "[]", "[]", "[]", tomorrow, 0, 3.0, tomorrow, "h1", b"", 0.0),
+                )
+                db.execute(
+                    "INSERT INTO docs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("99-Archive/linked-note.md", "99-Archive/linked-note.md", "archive", "Linked Postmortem",
+                     "Root cause from previous sprint", "Detailed root cause from previous sprint.", "[]", "[]", "[]", "", 1, 2.0, yesterday, "h2", b"", 0.0),
+                )
+                db.execute(
+                    "INSERT INTO associations VALUES (?,?,?,?)",
+                    ("02-Projects/temp-active.md", "99-Archive/linked-note.md", 0.85, "wikilink"),
+                )
+
+        r_act = json.loads(
+            run_script(
+                "pre_invocation.py",
+                stdin_obj={"conversationId": "u2", "invocationNum": 0, "isSubagent": False, "lastUserInput": "Check active-alias"},
+                env=clean_env,
+            ).stdout
+        )
+        msg = r_act["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Active Sprint", msg)
+        self.assertIn("Linked Postmortem", msg)
+        self.assertIn("1-hop wikilink", msg)
 
 
 if __name__ == "__main__":

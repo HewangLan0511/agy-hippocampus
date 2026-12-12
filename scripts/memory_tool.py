@@ -255,13 +255,31 @@ def cmd_init() -> int:
     return 0
 
 
-def cmd_search(query: str, max_hits: int = 25, include_archive: bool = True) -> int:
+def _is_until_expired(until_raw: str | None, today: datetime.date | None = None) -> bool:
+    if not until_raw:
+        return False
+    s = until_raw.strip()[:10]
+    try:
+        cleaned = datetime.date.fromisoformat(s).isoformat()
+    except ValueError:
+        return False
+    ref = today or datetime.date.today()
+    return ref.isoformat() > cleaned
+
+
+def cmd_search(
+    query: str,
+    max_hits: int = 25,
+    include_archive: bool = True,
+    lexical_only: bool = False,
+) -> int:
     q = query.strip().lower()
     if not q:
         print("EMPTY_QUERY")
         return 1
 
     scored_hits = []
+    matched_rels: set[str] = set()
     for path in iter_memory_notes(include_archive=include_archive):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -276,10 +294,27 @@ def cmd_search(query: str, max_hits: int = 25, include_archive: bool = True) -> 
         if not matched_lines:
             continue
         metrics = compute_note_metrics(path)
+        matched_rels.add(metrics["rel"].replace("\\", "/"))
         for lineno, line_text in matched_lines:
             scored_hits.append((metrics["search_score"], metrics["in_archive"], metrics["rel"], lineno, line_text))
 
-    if not scored_hits:
+    sem_hits: list[dict] = []
+    if not lexical_only and len(query.strip()) >= 4:
+        try:
+            import semantic_index as si
+
+            raw_sem = si.semantic_search(
+                query.strip(),
+                top_k=5,
+                min_cosine=0.43,
+                include_archive=include_archive,
+                vault_dir=VAULT_DIR,
+            )
+            sem_hits = [h for h in raw_sem if h["rel_path"] not in matched_rels][:5]
+        except Exception:
+            sem_hits = []
+
+    if not scored_hits and not sem_hits:
         print(f"NO_MATCHES for '{query}'")
         return 0
 
@@ -287,6 +322,126 @@ def cmd_search(query: str, max_hits: int = 25, include_archive: bool = True) -> 
     for score, in_archive, rel, lineno, text in scored_hits[:max_hits]:
         tag = f"archive:{score:.2f}" if in_archive else f"score:{score:.2f}"
         print(f"[{tag}] {rel}:{lineno}: {text}")
+
+    if sem_hits:
+        if scored_hits:
+            print("\n--- Optional Offline Semantic Matches ---")
+        for h in sem_hits:
+            tag = f"semantic-archive:{h['cosine']:.3f}" if h["in_archive"] else f"semantic:{h['cosine']:.3f}"
+            print(f"[{tag}] {h['rel_path']} | {h['title']} — {h['summary']}")
+
+        try:
+            import semantic_index as si
+
+            excl = {h["entry_id"] for h in sem_hits} | matched_rels
+            related = si.get_related_entries(
+                [sem_hits[0]["entry_id"]],
+                exclude_ids=excl,
+                max_items=1,
+                min_strength=0.68,
+                include_archive=include_archive,
+                vault_dir=VAULT_DIR,
+            )
+            if related:
+                r = related[0]
+                print(
+                    f"[related:{r['reason']}:{r['strength']:.2f}] {r['rel_path']} | "
+                    f"{r['title']} (via {r['anchor_title']}) — {r['summary']}"
+                )
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_recall(
+    query: str,
+    top_k: int = 5,
+    include_archive: bool = True,
+    lexical_only: bool = False,
+) -> int:
+    q = query.strip()
+    if not q:
+        print("EMPTY_QUERY")
+        return 1
+
+    if lexical_only:
+        return cmd_search(q, max_hits=top_k * 3, include_archive=include_archive, lexical_only=True)
+
+    try:
+        import semantic_index as si
+
+        hits = si.semantic_search(
+            q,
+            top_k=top_k,
+            min_cosine=0.40,
+            include_archive=include_archive,
+            vault_dir=VAULT_DIR,
+        )
+    except Exception as exc:
+        print(f"SEMANTIC_FALLBACK: {exc}", file=sys.stderr)
+        return cmd_search(q, max_hits=top_k * 3, include_archive=include_archive, lexical_only=True)
+
+    if not hits:
+        print(f"NO_SEMANTIC_MATCHES for '{q}' (falling back to keyword search)")
+        return cmd_search(q, max_hits=top_k * 3, include_archive=include_archive, lexical_only=True)
+
+    for idx, h in enumerate(hits, start=1):
+        arch = " [archive]" if h["in_archive"] else ""
+        print(f"{idx}. [cos={h['cosine']:.3f} margin={h['margin']:+.3f}]{arch} {h['title']} ({h['rel_path']})")
+        print(f"   {h['summary']}")
+
+    try:
+        import semantic_index as si
+
+        excl = {h["entry_id"] for h in hits}
+        related = si.get_related_entries(
+            [hits[0]["entry_id"]],
+            exclude_ids=excl,
+            max_items=2,
+            min_strength=0.65,
+            include_archive=include_archive,
+            vault_dir=VAULT_DIR,
+        )
+        if related:
+            print("\n[1-hop Associations]")
+            for r in related:
+                print(
+                    f"- ({r['reason']} {r['strength']:.2f} <- {r['anchor_title']}) "
+                    f"{r['title']} ({r['rel_path']}): {r['summary']}"
+                )
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_index_build(force: bool = False) -> int:
+    try:
+        import semantic_index as si
+
+        res = si.build_index(vault_dir=VAULT_DIR, force=force)
+    except Exception as exc:
+        print(f"INDEX_BUILD_FAILED: {exc}")
+        return 1
+    if not res.get("ok"):
+        print(f"INDEX_BUILD_SKIPPED: reason={res.get('reason')} db={res.get('db_path')}")
+        return 1
+    print(
+        f"INDEX_BUILT: docs={res['total_docs']} encoded={res['encoded']} removed={res['removed']} "
+        f"edges={res['edges']} pooling={res['pooling']} force={res['force']} "
+        f"elapsed={res['elapsed_ms']}ms | model={res['model_dir']}"
+    )
+    return 0
+
+
+def cmd_index_status() -> int:
+    try:
+        import semantic_index as si
+
+        st = si.index_status(vault_dir=VAULT_DIR)
+    except Exception as exc:
+        print(f"INDEX_STATUS_ERROR: {exc}")
+        return 1
+    print(json.dumps(st, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -348,6 +503,8 @@ def cmd_build_radar(top: int = 5) -> int:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         meta, body = parse_frontmatter(text)
+        if _is_until_expired(meta.get("until"), today=today):
+            continue
         m = compute_note_metrics(path, today=today)
         m["summary"] = _extract_note_summary(meta, body)
         items.append(m)
@@ -382,9 +539,18 @@ def cmd_build_radar(top: int = 5) -> int:
 
     _atomic_write_text(RADAR_FILE, "\n".join(lines).rstrip() + "\n")
     core_chars, core_state = _core_budget_info()
+    idx_note = ""
+    try:
+        import semantic_index as si
+
+        res = si.build_index(vault_dir=VAULT_DIR, force=False)
+        if res.get("ok"):
+            idx_note = f" | index=docs:{res['total_docs']},enc:{res['encoded']},edges:{res['edges']}({res['elapsed_ms']}ms)"
+    except Exception:
+        pass
     print(
         f"RADAR_BUILT: shown={len(shown)} total={len(items)} shelved={shelved} "
-        f"| core_chars={core_chars}/{MAX_CORE_CHARS} ({core_state})"
+        f"| core_chars={core_chars}/{MAX_CORE_CHARS} ({core_state}){idx_note}"
     )
     return 0
 
@@ -991,15 +1157,27 @@ def cmd_pack_backup(out_dir: str | None, include_persona: bool = True) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="AGY Hippocampus CLI (v2.0): human-like local Obsidian memory helper")
+    parser = argparse.ArgumentParser(description="AGY Hippocampus CLI (v2.1): human-like local Obsidian memory helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="Initialize vault folders and starter templates")
 
-    p_search = sub.add_parser("search", help="Search markdown memory files ranked by weight/recency")
-    p_search.add_argument("query", help="Keyword to search")
+    p_search = sub.add_parser("search", help="Hybrid keyword + optional offline semantic search across markdown memory")
+    p_search.add_argument("query", help="Keyword or natural-language query to search")
     p_search.add_argument("--no-archive", action="store_true", help="Exclude 99-Archive from search")
-    p_search.add_argument("--max-hits", type=int, default=25, help="Max results to print")
+    p_search.add_argument("--max-hits", type=int, default=25, help="Max keyword results to print")
+    p_search.add_argument("--lexical", action="store_true", help="Keyword-only search (skip semantic index)")
+
+    p_recall = sub.add_parser("recall", help="Semantic recall + 1-hop association lookup (falls back to keyword search)")
+    p_recall.add_argument("query", help="Natural-language clue to recall")
+    p_recall.add_argument("--top", type=int, default=5, help="Max semantic hits (default: 5)")
+    p_recall.add_argument("--no-archive", action="store_true", help="Exclude 99-Archive")
+    p_recall.add_argument("--lexical", action="store_true", help="Force keyword-only fallback")
+
+    p_idx_build = sub.add_parser("index-build", help="Build or incrementally update optional local ONNX semantic index")
+    p_idx_build.add_argument("--force", action="store_true", help="Rebuild all vectors from scratch")
+
+    sub.add_parser("index-status", help="Inspect optional local ONNX model and semantic index status")
 
     p_rank = sub.add_parser("rank", help="List memory notes ranked by effective heat score")
     p_rank.add_argument("--no-archive", action="store_true", help="Exclude 99-Archive")
@@ -1060,7 +1238,23 @@ def main() -> int:
     if args.cmd == "init":
         return cmd_init()
     if args.cmd == "search":
-        return cmd_search(args.query, max_hits=args.max_hits, include_archive=not args.no_archive)
+        return cmd_search(
+            args.query,
+            max_hits=args.max_hits,
+            include_archive=not args.no_archive,
+            lexical_only=args.lexical,
+        )
+    if args.cmd == "recall":
+        return cmd_recall(
+            args.query,
+            top_k=args.top,
+            include_archive=not args.no_archive,
+            lexical_only=args.lexical,
+        )
+    if args.cmd == "index-build":
+        return cmd_index_build(force=args.force)
+    if args.cmd == "index-status":
+        return cmd_index_status()
     if args.cmd == "rank":
         return cmd_rank(include_archive=not args.no_archive)
     if args.cmd == "touch":

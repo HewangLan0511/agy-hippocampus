@@ -2,13 +2,13 @@
 
 English · **[简体中文](./README.zh-CN.md)**
 
-A **zero-dependency, local-first, Obsidian-compatible long-term memory plugin (v2.0)** for **Google Antigravity**, modeled after human memory consolidation: *Forward Session Capture -> Progressive 48h Working Memory -> Anti-Bloat Dual Cards (Locked Core + Top-5 Radar) -> Deterministic Core-Card Growth -> Clue-Triggered Flashback -> Nightly Sleep Consolidation*.
+A **zero-dependency, local-first, Obsidian-compatible long-term memory plugin (v2.1)** for **Google Antigravity**, modeled after human memory consolidation: *Forward Session Capture -> Progressive 48h Working Memory -> Anti-Bloat Dual Cards (Locked Core + Top-5 Radar) -> Deterministic Core-Card Growth -> Hybrid Clue & Optional Semantic Flashback + 1-Hop Associations -> Nightly Sleep Consolidation*.
 
 ---
 
-## Why `agy-hippocampus` v2.0?
+## Why `agy-hippocampus` v2.1?
 
-- **Zero External Dependencies & Zero Persistent MCP Overhead**: Pure Python 3.10+ standard library (`sqlite3`, `json`, `zipfile`, `pathlib`). No vector DB, no background daemon, no external LLM API keys, and zero permanent MCP tool token bloat.
+- **Zero External Dependencies by Default & Zero Persistent MCP Overhead**: Core features use pure Python 3.10+ standard library (`sqlite3`, `json`, `zipfile`, `pathlib`). No vector DB, no background daemon, no external LLM API keys, and zero permanent MCP tool token bloat.
 - **Anti-Bloat Dual-Card Surface Memory (`00-Core.md` + `00-Radar.md`)**:
   - **`00-Core.md` (Locked, Hard Cap <= 800 chars)**: Stable identity, environment, hard preferences, and distilled capabilities. Nightly/weekly automations are strictly forbidden from rewriting it, eliminating prompt drift and bloat.
   - **`00-Radar.md` (Deterministic Top-5 Active Projects)**: Rebuilt by `memory_tool.py build-radar --top 5`. Projects beyond Top 5 stay safely shelved in `02-Projects/` without bloating the system prompt and surface automatically when mentioned.
@@ -21,7 +21,11 @@ A **zero-dependency, local-first, Obsidian-compatible long-term memory plugin (v
   - **Progressive Temporal Resolution**: `SessionStart` loads the last 48h of other windows' activity (seamless across nightly `98-Inbox/processed/` rotation) — `< 2h` detailed (user-centric), `2–24h` compact one-liner, `24–48h` brief fallback within a 700-char budget.
   - **Parallel-Window Live Delta Sync**: `PreInvocation` uses a lightweight stat-only mtime check to incrementally sync new turns from other open windows with **0 injection / 0 disk writes** when nothing changed or during steady-state tool loops (`invocationNum > 0`).
   - **`/compact` Self-Healing + Self-Turn Recovery**: Automatically detects context compaction checkpoints, re-anchors `00-Core.md` + `00-Radar.md`, and recovers the current session's last 2 user turns.
-- **Single-Shot Keyword & Colloquial Alias Flashbacks**: Frontmatter `aliases` and `keywords` let shelved projects, decisions, and archives surface immediately on natural-language cues (<= 2 items, <= 900 chars, deduplicated per conversation).
+- **Single-Shot Hybrid Flashback & 1-Hop Associations (Optional BYOM ONNX)**:
+  - **Stage 1 (0ms, always on)**: High-precision keyword & colloquial `aliases` matching from YAML frontmatter.
+  - **Stage 2 (optional, on-demand)**: When no keyword hits and you have configured a local ONNX embedding model, falls back to offline semantic retrieval with strict cosine + top-1/top-2 margin anti-noise gating.
+  - **Stage 3 (<2ms, pure SQLite)**: Follows precomputed Obsidian `[[wikilinks]]` and strong semantic/tag edges to surface at most **1 gentle 1-hop related memory** without loading ONNX.
+  - **Temporary `until` Expiry**: Add `until: YYYY-MM-DD` to note frontmatter or `[until:YYYY-MM-DD]` to decision bullets so time-boxed items automatically retire from radar and flashbacks after that date (files are never deleted).
 - **Subagent & Swarm Isolation + Strict Fail-Open**: Read-only SQLite protobuf probe skips background subagents / Swarm workers across all three hooks; atomic `os.replace` writes and top-level fail-open guards ensure normal chats are never blocked.
 - **No Unconfirmed Cold Archival**: `decay` defaults to dry-run and explicitly guards against moving active projects to `99-Archive/` without user approval.
 
@@ -51,7 +55,28 @@ python scripts/install.py --vault ~/Documents/AgyMemory
 
 Open your vault folder (`~/AgyMemory`) directly in **Obsidian** to browse, edit, and graph-view all memories as plain Markdown.
 
-### 2. Uninstall
+### 2. Optional: Enable Offline Semantic Recall & 1-Hop Associations (Bring Your Own Model)
+
+The plugin works 100% out of the box with zero third-party packages. No model binaries are bundled in this repository — if you want fuzzy natural-language semantic recall and 1-hop associations, pick any lightweight ONNX sentence-embedding model for your language:
+
+1. **Install the optional local inference packages**:
+   ```bash
+   pip install numpy onnxruntime tokenizers
+   ```
+2. **Download your preferred ONNX embedding model** (needs `model.onnx` or `onnx/model_quantized.onnx` + `tokenizer.json`):
+   - **Chinese**: `Xenova/bge-small-zh-v1.5` (~24 MB quantized)
+   - **English**: `Xenova/bge-small-en-v1.5` (~33 MB quantized)
+   - **Multilingual**: `Xenova/multilingual-e5-small` (~118 MB quantized)
+3. **Place the model files** in `~/.gemini/config/plugins/agy-hippocampus/models/` **or** point `AGY_EMBED_MODEL_DIR` to your model folder.
+   - Optional overrides: `AGY_EMBED_QUERY_PREFIX` (auto-detected for `bge`/`e5` by default) and `AGY_EMBED_POOLING` (`cls` or `mean`, auto-detected).
+4. **Build the derived index** (stored inside `98-Inbox/runtime/semantic_index.sqlite`, automatically excluded from Git and backups, and incrementally refreshed by `build-radar`):
+   ```bash
+   python ~/.gemini/config/plugins/agy-hippocampus/scripts/memory_tool.py index-build
+   python ~/.gemini/config/plugins/agy-hippocampus/scripts/memory_tool.py index-status
+   ```
+   If the model folder is ever removed, `agy-hippocampus` silently falls back to zero-dependency keyword/alias mode.
+
+### 3. Uninstall
 
 ```bash
 python scripts/install.py --uninstall
@@ -98,7 +123,10 @@ python scripts/memory_tool.py candidate-record \
 python scripts/memory_tool.py candidate-decide \
   --id engr-123456 --decision promote                       # promote / dismiss / snooze
 python scripts/memory_tool.py candidate-gc                  # Expire stale observations & cooldowns
-python scripts/memory_tool.py search "keyword"              # Weight/recency-ranked search
+python scripts/memory_tool.py search "keyword or phrase"    # Hybrid keyword + optional semantic search (--lexical for keyword-only)
+python scripts/memory_tool.py recall "fuzzy clue"           # Semantic recall + 1-hop associations
+python scripts/memory_tool.py index-build [--force]         # Build/refresh optional local ONNX semantic index
+python scripts/memory_tool.py index-status                  # Check optional model & index cache status
 python scripts/memory_tool.py rank                          # Show effective heat table
 python scripts/memory_tool.py touch "99-Archive/foo.md"     # Refresh recency (2x auto-revives)
 python scripts/memory_tool.py decay                         # Dry-run half-life decay check

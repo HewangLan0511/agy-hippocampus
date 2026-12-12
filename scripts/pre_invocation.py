@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""PreInvocation hook (v2.0):
+"""PreInvocation hook (v2.1):
 1. Steady-state fast path: invocationNum > 0 -> 0 injection, 0 disk writes (KV-cache friendly).
 2. Subagent guard: skip background subagents / Swarm workers.
 3. /compact self-healing: re-anchor dual cards (00-Core.md + 00-Radar.md) + recent self user turns.
 4. Parallel-session live delta sync: lightweight stat-gated incremental sync of other windows' updates.
-5. Single-shot deduplicated keyword & alias flashback: surface relevant project/decision/archive
-   snippets immediately on matching clues (at most once per note/item per conversation).
+5. Three-stage single-shot deduplicated flashback (respecting optional `until` expiry):
+   - Stage 1 (0ms): high-precision keyword & colloquial alias matching.
+   - Stage 2 (on-demand): optional local ONNX semantic fallback when Stage 1 finds 0 hits.
+   - Stage 3 (<2ms, pure SQLite): 1-hop gentle association from primary hits (max 1 neighbor).
 """
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import re
 from pathlib import Path
@@ -17,6 +20,7 @@ from typing import Any
 
 from hook_common import (
     MAX_DELTA_WM_CHARS,
+    TRIVIAL_CONFIRM_RE,
     VAULT_DIR,
     emit_json,
     get_latest_inbox_mtime,
@@ -45,6 +49,42 @@ STOP_TRIGGERS = {
 MAX_FLASHBACK_ITEMS = 2
 MAX_FLASHBACK_TOTAL_CHARS = 900
 MAX_SINGLE_SNIPPET_CHARS = 420
+MAX_RELATED_SNIPPET_CHARS = 260
+
+SEMANTIC_MIN_QUERY_CHARS = 5
+SEMANTIC_STRONG_COSINE = 0.56
+SEMANTIC_MARGIN_COSINE = 0.44
+SEMANTIC_MIN_MARGIN = 0.06
+ASSOC_MIN_STRENGTH = 0.70
+
+UNTIL_TAG_RE = re.compile(r"\[until:(\d{4}-\d{2}-\d{2})\]", re.IGNORECASE)
+CHITCHAT_ONLY_RE = re.compile(
+    r"^(?:thanks?|thank you|thx|hi|hello|hey|bye|good morning|good night|got it|sounds good|"
+    r"嗯+|哦+|好[的呀啊啦]?|行[啊吧]?|可以[呀啊]?|收到|谢谢[你呀]?|哈哈+|早安|晚安|拜拜|没问题|明白了|懂了)[!！。.?？~～\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_until_expired(until_raw: str | None, today_iso: str) -> bool:
+    if not until_raw:
+        return False
+    s = until_raw.strip()[:10]
+    try:
+        cleaned = datetime.date.fromisoformat(s).isoformat()
+    except ValueError:
+        return False
+    return today_iso > cleaned
+
+
+def _should_try_semantic(user_clean: str) -> bool:
+    if not user_clean or user_clean.startswith("/"):
+        return False
+    compact = re.sub(r"\s+", "", user_clean)
+    if len(compact) < SEMANTIC_MIN_QUERY_CHARS:
+        return False
+    if TRIVIAL_CONFIRM_RE.match(compact) or CHITCHAT_ONLY_RE.match(user_clean):
+        return False
+    return True
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -148,9 +188,13 @@ def _match_decision_bullets(
         return hits
 
     _, body = parse_frontmatter(text)
+    today_iso = datetime.date.today().isoformat()
     for line in body.splitlines():
         s = line.strip()
         if not s.startswith("- "):
+            continue
+        until_m = UNTIL_TAG_RE.search(s)
+        if until_m and _is_until_expired(until_m.group(1), today_iso):
             continue
         m = re.match(r"-\s+\*\*(.*?)\*\*[：:]\s*(.*)", s)
         if not m:
@@ -228,6 +272,8 @@ def find_flashbacks(user_input: str, already_flashed: set[str]) -> list[tuple[st
             except Exception:
                 continue
             meta, body = parse_frontmatter(text)
+            if _is_until_expired(meta.get("until"), datetime.date.today().isoformat()):
+                continue
             triggers = _extract_triggers_from_note(path, meta)
             matched_kw = ""
             for trig in triggers:
@@ -244,6 +290,67 @@ def find_flashbacks(user_input: str, already_flashed: set[str]) -> list[tuple[st
             title = meta.get("title") or path.stem
             results.append((rel, f"{title} ({rel} · matched '{matched_kw}')", snippet))
             total_chars += len(snippet)
+
+    # 3. Stage 2 (optional offline semantic fallback): only when keyword matching found 0 hits
+    if not results and _should_try_semantic(user_clean):
+        try:
+            import semantic_index as si
+
+            sem_hits = si.semantic_search(
+                user_clean,
+                top_k=2,
+                min_cosine=SEMANTIC_MARGIN_COSINE,
+                include_archive=True,
+                exclude_ids=already_flashed,
+                vault_dir=VAULT_DIR,
+            )
+            if sem_hits:
+                top = sem_hits[0]
+                cos = float(top["cosine"])
+                margin = float(top.get("margin", 0.0))
+                if cos >= SEMANTIC_STRONG_COSINE or (
+                    cos >= SEMANTIC_MARGIN_COSINE and margin >= SEMANTIC_MIN_MARGIN
+                ):
+                    snippet = (top.get("snippet") or top.get("summary") or "").strip()
+                    if snippet:
+                        if len(snippet) > MAX_SINGLE_SNIPPET_CHARS:
+                            snippet = snippet[:MAX_SINGLE_SNIPPET_CHARS].rstrip() + "..."
+                        label = f"{top['title']} ({top['rel_path']} · semantic {cos:.2f})"
+                        results.append((top["entry_id"], label, snippet))
+                        total_chars += len(snippet)
+        except Exception:
+            pass
+
+    # 4. Stage 3 (<2ms pure SQLite 1-hop gentle association): at most 1 strong neighbor
+    if results and len(results) < MAX_FLASHBACK_ITEMS:
+        try:
+            import semantic_index as si
+
+            anchor_ids = [item[0] for item in results]
+            excl = set(already_flashed) | set(anchor_ids)
+            related = si.get_related_entries(
+                anchor_ids,
+                exclude_ids=excl,
+                max_items=1,
+                min_strength=ASSOC_MIN_STRENGTH,
+                include_archive=True,
+                vault_dir=VAULT_DIR,
+            )
+            if related:
+                rel_item = related[0]
+                snippet = (rel_item.get("snippet") or rel_item.get("summary") or "").strip()
+                if snippet:
+                    if len(snippet) > MAX_RELATED_SNIPPET_CHARS:
+                        snippet = snippet[:MAX_RELATED_SNIPPET_CHARS].rstrip() + "..."
+                    if total_chars + len(snippet) <= MAX_FLASHBACK_TOTAL_CHARS:
+                        label = (
+                            f"{rel_item['title']} ({rel_item['rel_path']} · "
+                            f"1-hop {rel_item['reason']} from '{rel_item['anchor_title']}' {rel_item['strength']:.2f})"
+                        )
+                        results.append((rel_item["entry_id"], label, snippet))
+                        total_chars += len(snippet)
+        except Exception:
+            pass
 
     return results
 

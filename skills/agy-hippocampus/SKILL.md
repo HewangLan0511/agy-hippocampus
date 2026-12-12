@@ -3,15 +3,15 @@ name: agy-hippocampus
 description: Manage a local-first, Obsidian-compatible cross-project memory vault (default ~/AgyMemory or $AGY_MEMORY_VAULT). Activate when searching past project details, recording preference candidates or decisions, consolidating sharded 98-Inbox, refreshing 00-Radar.md, running half-life decay/archival, or creating portable vault backups.
 ---
 
-# AGY Hippocampus (`agy-hippocampus` · v2.0)
+# AGY Hippocampus (`agy-hippocampus` · v2.1)
 
 ## Vault Structure (`~/AgyMemory` or `$AGY_MEMORY_VAULT`)
 - `00-Core.md`: Locked core card (hard cap <= 800 chars). Auto-loaded on `SessionStart` and `/compact`. Nightly/weekly consolidations must NEVER overwrite it; changes require explicit user approval via the observation pool.
 - `00-Radar.md`: Deterministically generated Top-5 active project radar (`memory_tool.py build-radar --top 5`). Do NOT hand-edit; projects beyond Top 5 stay safely shelved in `02-Projects/` and surface via keyword/alias flashbacks.
 - `01-Profile/preferences.md`: Detailed environment, coding habits, and aesthetic preferences (`pinned: true`).
 - `01-Profile/core-candidates.json` (+ auto-rendered `core-candidates.md`): Deterministic observation pool for core-card growth (`observing` -> `ready` after >= 2 distinct days AND >= 2 distinct sessions).
-- `02-Projects/<project>.md`: Active project notes with YAML frontmatter (`summary`, `aliases`, `keywords`, `last_touched`, `capability`, `status`).
-- `03-Decisions/README.md`: Cross-project architectural decisions and pitfall logs (`pinned: true`).
+- `02-Projects/<project>.md`: Active project notes with YAML frontmatter (`summary`, `aliases`, `keywords`, `last_touched`, `capability`, `status`, optional `until: YYYY-MM-DD`).
+- `03-Decisions/README.md`: Cross-project architectural decisions and pitfall logs (`pinned: true`, supports inline `[until:YYYY-MM-DD]`).
 - `04-Daily/YYYY-MM-DD.md`: Nightly consolidation logs.
 - `98-Inbox/YYYY-MM-DD/<convId8>.jsonl`: Per-conversation sharded denoised conversation snippets captured by the `Stop` hook (archived to `98-Inbox/processed/` after consolidation; 100% compatible with legacy flat `*.jsonl`).
 - `99-Archive/`: Cold memories demoted only after user confirmation (never hard-deleted; still searchable and auto-revivable).
@@ -21,9 +21,14 @@ description: Manage a local-first, Obsidian-compatible cross-project memory vaul
 # Initialize dual-card vault templates (non-destructive)
 python scripts/memory_tool.py init
 
-# Search ranked by weight & recency / view heat table
-python scripts/memory_tool.py search "<keyword>"
+# Hybrid keyword + optional semantic search / fuzzy recall / heat table
+python scripts/memory_tool.py search "<keyword or phrase>"
+python scripts/memory_tool.py recall "<natural-language clue>"
 python scripts/memory_tool.py rank
+
+# Optional bring-your-own-ONNX semantic index (auto-updated by build-radar when configured)
+python scripts/memory_tool.py index-status
+python scripts/memory_tool.py index-build [--force]
 
 # Deterministically rebuild Top-5 radar & verify 00-Core.md 800-char budget
 python scripts/memory_tool.py build-radar --top 5
